@@ -243,3 +243,92 @@ class ObstacleManager:
     def config(self):
         return dict(seleccion_celdas="manual", battery_margin=OBSTACLE_BATTERY_MARGIN,
                     cambios=list(self.changes), obstaculos_finales=[list(c) for c in self.active])
+
+
+# Gestor automático independiente; conserva la interfaz manual anterior.
+from random import Random
+from config import (DYNAMIC_MAX_OBSTACLES, DYNAMIC_MIN_INTERVAL,
+                    DYNAMIC_MAX_INTERVAL, DYNAMIC_EVENT_PROBABILITIES)
+
+
+class DynamicObstacleManager(ObstacleManager):
+    """Un reloj de acciones acumuladas, persistente entre episodios."""
+    def __init__(self, env, seed=42):
+        super().__init__(env)
+        self.rng = Random(seed)
+        self.total_steps = 0
+        self.next_event = self.rng.randint(DYNAMIC_MIN_INTERVAL, DYNAMIC_MAX_INTERVAL)
+        self.effective_changes = 0
+        self.attempted_events = 0
+        self.episode_max = len(self.active)
+        self.obstacle_step_sum = 0
+        self.episode_obstacle_step_sum = 0
+        self.episode_steps = 0
+
+    @property
+    def enabled(self):
+        return True
+
+    def phase(self, episode=None):
+        return "dinámico"
+
+    def start_episode(self, episode):
+        super().start_episode(episode)
+        self.episode_max = len(self.active)
+        self.episode_obstacle_step_sum = 0
+        self.episode_steps = 0
+
+    def before_action(self, step):
+        """Llamar exactamente una vez antes de cada acción real, no de planificación."""
+        events = []
+        if self.total_steps >= self.next_event:
+            self.next_event = self.total_steps + self.rng.randint(
+                DYNAMIC_MIN_INTERVAL, DYNAMIC_MAX_INTERVAL)
+            events = self.random_event(step)
+        self._mark_presence()
+        self.episode_max = max(self.episode_max, len(self.active))
+        self.obstacle_step_sum += len(self.active)
+        self.episode_obstacle_step_sum += len(self.active)
+        self.episode_steps += 1
+        self.total_steps += 1
+        return events
+
+    def random_event(self, step):
+        self.attempted_events += 1
+        old = set(self.active)
+        kinds = tuple(DYNAMIC_EVENT_PROBABILITIES)
+        kind = self.rng.choices(kinds, weights=list(DYNAMIC_EVENT_PROBABILITIES.values()))[0]
+        if kind == "keep":
+            return []
+        removed = set()
+        added = set()
+        if kind in ("remove", "replace"):
+            if not old:
+                self.skipped += 1
+                return []
+            removed = set(self.rng.sample(sorted(old), self.rng.randint(1, len(old))))
+        if kind in ("add", "replace"):
+            free = [c for c in self.candidates if c not in old and c != self.env.position]
+            capacity = min(len(free), DYNAMIC_MAX_OBSTACLES - len(old - removed))
+            if capacity <= 0:
+                self.skipped += 1
+                return []
+            added = set(self.rng.sample(free, self.rng.randint(1, capacity)))
+        proposed = (old - removed) | added
+        if self._validate_layout(proposed, True):
+            self.skipped += 1
+            return []
+        # Aplicar el lote completo solo después de validar su configuración final.
+        self.env.blocked_positions.clear()
+        self.env.blocked_positions.update(proposed)
+        self.effective_changes += 1
+        self.appeared += len(added)
+        self.removed += len(removed)
+        self.used_cells.update(added)
+        self.max_observed = max(self.max_observed, len(proposed))
+        self.episode_max = max(self.episode_max, len(proposed))
+        self._mark_presence()
+        events = [("remove", c) for c in sorted(removed)] + [("add", c) for c in sorted(added)]
+        for event, cell in events:
+            self._record(event, cell, step)
+        return events

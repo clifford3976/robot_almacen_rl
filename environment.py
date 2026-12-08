@@ -15,7 +15,7 @@ from config import (
 
 class WarehouseEnv:
 
-    def __init__(self):
+    def __init__(self, dynamic=False, seed=42):
         self.start = START
         self.pickup = PICKUP
         self.delivery = DELIVERY
@@ -29,6 +29,13 @@ class WarehouseEnv:
         self.has_package = 0
         self.battery = INITIAL_BATTERY
         self.done = False
+        self.dynamic_manager = None
+        self.episode = 0
+        self.episode_step = 0
+        self.last_events = []
+        if dynamic:
+            from dynamic_obstacles import DynamicObstacleManager
+            self.dynamic_manager = DynamicObstacleManager(self, seed=seed)
 
     def get_state(self):
         """
@@ -56,6 +63,11 @@ class WarehouseEnv:
         self.battery = INITIAL_BATTERY
         self.done = False
 
+        self.episode += 1
+        self.episode_step = 0
+        self.last_events = []
+        if self.dynamic_manager is not None:
+            self.dynamic_manager.start_episode(self.episode)
         return self.get_state()
 
     def is_valid_position(self, position):
@@ -289,4 +301,20 @@ class WarehouseEnv:
             reward -= 50
             self.done = True
 
+        # Actualizar después de ejecutar la acción elegida, antes de devolver s'.
+        self.episode_step += 1
+        self.last_events = []
+        if self.dynamic_manager is not None:
+            manager = self.dynamic_manager
+            # Contabilizar la configuración usada en esta acción.
+            manager.episode_max = max(manager.episode_max, len(manager.active))
+            manager.obstacle_step_sum += len(manager.active)
+            manager.episode_obstacle_step_sum += len(manager.active)
+            manager.episode_steps += 1
+            manager.total_steps += 1
+            if manager.total_steps >= manager.next_event and not self.done:
+                from config import DYNAMIC_MIN_INTERVAL, DYNAMIC_MAX_INTERVAL
+                manager.next_event = manager.total_steps + manager.rng.randint(
+                    DYNAMIC_MIN_INTERVAL, DYNAMIC_MAX_INTERVAL)
+                self.last_events = manager.random_event(self.episode_step)
         return self.get_state(), reward, self.done

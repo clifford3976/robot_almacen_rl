@@ -19,7 +19,7 @@ PLANNING_STEPS = 10
 PRIORITY_THRESHOLD = 0.01
 
 # Entrenamiento y evaluación
-TOTAL_EPISODES = 10000
+TOTAL_EPISODES = 20000
 EVALUATION_EPISODES = 100
 
 # Acciones disponibles
@@ -49,6 +49,17 @@ SHELVES = {
     if cell == "#"
 }
 
-# Obstáculos manuales: inicialmente ninguno, sin generación aleatoria.
+# Validación de obstáculos: margen de seguridad de batería.
 # Margen de seguridad adicional sobre las acciones mínimas necesarias.
 OBSTACLE_BATTERY_MARGIN = 2
+
+# Entorno dinámico: cambios automáticos durante el entrenamiento
+DYNAMIC_MAX_OBSTACLES = 5
+DYNAMIC_MIN_INTERVAL = 5
+DYNAMIC_MAX_INTERVAL = 15
+DYNAMIC_EVENT_PROBABILITIES = {
+    "add": 0.30,
+    "remove": 0.30,
+    "replace": 0.30,
+    "keep": 0.10,
+}

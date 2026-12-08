@@ -13,6 +13,7 @@ if sys.platform == "win32":
 import pygame
 import csv
 import pickle
+import random
 import numpy as np
 from pathlib import Path
 from time import perf_counter
@@ -32,7 +33,7 @@ ALGORITHMS = {
 }
 MOVE = {"arriba": (-1, 0), "abajo": (1, 0),
         "izquierda": (0, -1), "derecha": (0, 1)}
-SCENARIOS = ("Exploratorio", "1 · Sin obstáculos", "2 · Obstáculos fijos", "3 · Adaptación")
+SCENARIOS = ("", "1 · Sin obstáculos", "2 · Obstáculos fijos", "3 · Entorno dinámico")
 FPS = 60
 SPEEDS = (1, 2, 5, 10, 25, 50, 100, 500,1000, 5000)
 BASE_DURATION = 0.38
@@ -85,14 +86,19 @@ def summarize_optimality(history):
 
 
 class Simulator:
-    def __init__(self):
+    def __init__(self, seed=None, demo=False):
         global RESULTS
+        self.demo = True
+        self.phase = "antes"
+        self.model_path = None
+        self.model_error = ""
+        self.seed = seed
         self.sessions = {}
         self.summaries = {}
         self.saved_summaries = {}
         self.table_scroll = 0
         self.saved_source = RESULTS / "comparacion_algoritmos.csv"
-        if self.saved_source.exists():
+        if not self.demo and self.saved_source.exists():
             try:
                 with self.saved_source.open(encoding="utf-8-sig", newline="") as f:
                     self.saved_summaries = {r["algoritmo"]: r for r in csv.DictReader(f)
@@ -105,7 +111,7 @@ class Simulator:
         self.report_scroll = 0
         self.report_buttons = []
         self.histories = {}
-        if (RESULTS / "comparacion_algoritmos.csv").exists():
+        if not self.demo and (RESULTS / "comparacion_algoritmos.csv").exists():
             from datetime import datetime
             RESULTS = RESULTS / datetime.now().strftime("ejecucion_%Y%m%d_%H%M%S_%f")
         self.names = list(ALGORITHMS)
@@ -115,7 +121,7 @@ class Simulator:
         self.small = pygame.font.SysFont("segoeui,arial", 13)
         self.dropdown = False
         self.scenario_dropdown = False
-        self.scenario = 0
+        self.scenario = 1
         self.experimental_layout = {(2, 7), (3, 2), (4, 5), (5, 3), (5, 9)}
         self.layout_locked = False
         self.scenario_results = {}
@@ -125,242 +131,110 @@ class Simulator:
         self.editing_obstacles = False
         self.reset()
 
-    def reset(self):
+    def reset(self, preserve=False):
         self.credit = 0.0
         self.editing_obstacles = False
         self.obstacle_message = ""
-        self.env = WarehouseEnv()
+        self.model_path = None
+        self.model_error = ""
+        seed = self.seed if self.seed is not None else 42
+        random.seed(seed)
+        np.random.seed(seed)
+        self.env = WarehouseEnv(dynamic=self.scenario == 3, seed=seed)
+        if self.scenario == 2:
+            self.env.blocked_positions.update(self.experimental_layout)
         self.agent = ALGORITHMS[self.selected](self.env)
-        self.obstacles = ObstacleManager(self.env)
-        self.obstacle_events = []
-        self.obstacle_history = []
-        self.optimal_cache = {}
-        self.optimality_history = []
+        try:
+            from trained_models import load_demo_agent
+            self.agent, self.model_path = load_demo_agent(
+                 self.env, self.selected, self.scenario
+)
+            self.agent.epsilon = 0.0
+        except Exception as exc:
+            self.model_error = str(exc)
+            print("Modelo no disponible:", exc)
+        self.obstacles = self.env.dynamic_manager or ObstacleManager(self.env)
         self.obstacle_fx = {"born": {}, "ghosts": {}}
         self.episode = 1
         self.compute_time = 0.0
-        self.batteries = []
-        self.epsilons = []
-        self.rewards = []
-        self.steps = []
-        self.successes = []
-        self.running = False
+        self.rewards, self.steps, self.successes = [], [], []
+        self.running = self.complete = self.started = False
         self.error = ""
-        self.complete = False
-        self.started = False
         self.begin_episode()
+        if self.model_error:
+            self.status = "Sin modelo oficial"
 
     def begin_episode(self):
         self.env.reset()
-        self.obstacles.start_episode(self.episode)
-        if self.scenario == 2 or (self.scenario == 3 and self.episode >= 4001):
-            for cell in sorted(self.experimental_layout - self.env.blocked_positions):
-                accepted, message, _ = self.obstacles.toggle(cell, 0)
-                if not accepted:
-                    self.error = message
-                    self.running = False
-                    break
-        self.obstacle_fx["born"].clear()
-        self.obstacle_fx["ghosts"].clear()
+        self.obstacle_fx = {"born": {}, "ghosts": {}}
         self.step_count = 0
-        self.obstacle_steps = 0
-        self.episode_layouts = set()
         self.reward_total = 0.0
-        self.finished = False
-        self.failed = False
+        self.finished = self.failed = False
         self.heading = (0, 1)
-        self.start_pos = tuple(self.env.position)
-        self.target_pos = self.start_pos
+        self.start_pos = self.target_pos = tuple(self.env.position)
         self.progress = 1.0
         self.elapsed = 0.0
         self.package_taken = False
         self.trajectory = []
-        self.status = "Buscando paquete" if self.running else "Listo para iniciar"
+        self.status = "Listo para iniciar"
 
-    def episode_optimality(self):
-        """Referencia independiente del agente, solo para mapas constantes."""
-        result = dict(acciones_optimas=None, brecha_optimalidad_pct=None,
-                      estado_optimalidad="mapa_variable")
-        if len(self.episode_layouts) != 1:
-            return result
-        layout = next(iter(self.episode_layouts))
-        if layout not in self.optimal_cache:
-            reference = WarehouseEnv()
-            reference.blocked_positions = set(layout)
-            route = optimal_mission(reference, from_start=True)
-            self.optimal_cache[layout] = (route["total_actions"]
-                                         if route is not None and route["feasible"] else None)
-        optimum = self.optimal_cache[layout]
-        result["acciones_optimas"] = optimum
-        if not self.finished:
-            result["estado_optimalidad"] = "mision_fallida"
-        elif optimum is None:
-            result["estado_optimalidad"] = "sin_referencia_factible"
-        elif self.step_count < optimum:
-            result["estado_optimalidad"] = "inconsistencia"
-        else:
-            result["brecha_optimalidad_pct"] = optimality_gap(self.step_count, optimum)
-            result["estado_optimalidad"] = "comparable"
-        return result
 
     def start_pause(self):
-        if self.complete or self.error:
+        if not self.model_path:
+            self.status = "Sin modelo oficial"
             return
-        if not self.running:
-            if self.scenario in (2, 3):
-                if not self.experimental_layout:
-                    self.obstacle_message = "Configura obstáculos en el escenario 2 antes de iniciar."
-                    return
-                self.layout_locked = True
-            self.started = True
-            if self.scenario:
-                self.editing_obstacles = False
+        if self.error:
+            return
+        if self.finished or self.failed:
+            self.episode += 1
+            self.begin_episode()
         self.running = not self.running
         self.credit = 0.0
-        if not self.running:
-            self.status = "En pausa"
-        elif self.finished or self.failed:
-            self.status = "Entrega completada" if self.finished else "Misión fallida"
-        else:
-            self.status = "Transportando paquete" if self.env.has_package else "Buscando paquete"
+        self.status = ("Transportando paquete" if self.env.has_package else "Buscando paquete") if self.running else "En pausa"
 
     def advance(self):
         try:
-            # Obstáculos dinámicos: se aplican antes de decidir y no cuentan
-            # como tiempo de cálculo del algoritmo.
-            events = self.obstacles.before_action(self.step_count)
-            if events:
-                self.note_obstacle_events(events)
-            started = perf_counter()
             state = self.env.get_state()
-            action = self.agent.choose_action(state)
+            valid = self.env.get_valid_actions(state)
+            indices = [self.agent.actions.index(a) for a in valid]
+            values = self.agent.q_table.get(self.agent.compact_state(state), np.zeros(len(self.agent.actions)))
+            best = max(values[i] for i in indices)
+            action = self.agent.actions[np.random.choice([i for i in indices if values[i] == best])]
             old_pos = tuple(self.env.position)
-            outcome = self.env.step(action)
-            reward, done = outcome[1], bool(outcome[2])
-            next_state = self.env.get_state()
-            self.agent.update(state, action, reward, next_state, done)
-            self.agent.real_update_count += 1
-            self.compute_time += perf_counter() - started
+            before = set(self.env.blocked_positions)
+            _, reward, done = self.env.step(action)
+            after = set(self.env.blocked_positions)
+            events = [("add", c) for c in sorted(after-before)] + [("remove", c) for c in sorted(before-after)]
+            self.note_obstacle_events(events)
+            if events:
+                self.obstacle_message = f"Agregados: {len(after-before)} · Retirados: {len(before-after)}"
             self.step_count += 1
-            self.obstacle_steps += int(bool(state[4]))
-            self.episode_layouts.add(tuple(state[4]))
             self.reward_total += float(reward)
-            self.start_pos = old_pos
-            self.target_pos = tuple(self.env.position)
+            self.start_pos, self.target_pos = old_pos, tuple(self.env.position)
             if old_pos != self.target_pos:
                 self.trajectory.append((old_pos, self.target_pos, bool(state[2])))
-            self.progress = 0.0
-            self.elapsed = 0.0
+            self.progress = self.elapsed = 0.0
             if action in MOVE:
                 self.heading = MOVE[action]
-            if self.env.has_package or (action == "entregar" and done and reward > 0):
-                self.package_taken = True
+            self.finished = bool(done and action == "entregar" and reward == 99)
+            self.failed = bool(done and not self.finished)
+            self.package_taken = self.package_taken or bool(self.env.has_package) or self.finished
             if done:
-                self.finished = action == "entregar" and reward > 0
-                self.failed = not self.finished
                 self.rewards.append(self.reward_total)
                 self.steps.append(self.step_count)
                 self.successes.append(int(self.finished))
-                self.obstacle_events.append(int(self.obstacle_steps > 0))
-                self.obstacle_history.append(dict(
-                    pasos_con_obstaculos=self.obstacle_steps,
-                    modo="OFF" if not self.obstacle_steps else "ON" if self.obstacle_steps == self.step_count else "mixto",
-                    configuraciones=sorted(self.episode_layouts)))
-                self.optimality_history.append(self.episode_optimality())
-                self.batteries.append(self.env.battery)
-                self.epsilons.append(self.agent.epsilon)
-                self.agent.decay_epsilon()
                 self.status = "Entrega completada" if self.finished else "Misión fallida"
-                self.complete = self.episode >= TOTAL_EPISODES
-                if self.complete:
-                    self.save_results()
-                    self.status = "Entrenamiento completado"
-                    self.open_report(self.selected)
+                self.running = False
+                self.progress = 1.0
             else:
                 self.status = "Transportando paquete" if self.env.has_package else "Buscando paquete"
         except Exception as exc:
             self.running = False
             self.error = str(exc)
-            self.status = "Error de entrenamiento"
+            self.status = "Error de misión"
             import traceback
             traceback.print_exc()
 
-    def save_results(self):
-        n = len(self.rewards)
-        successful = [p for p, ok in zip(self.steps, self.successes) if ok]
-        summary = {
-            "algoritmo": self.selected,
-            "episodios": n,
-            "entregas_exitosas": sum(self.successes),
-            "episodios_fallidos": n - sum(self.successes),
-            "tasa_exito_pct": 100 * sum(self.successes) / n,
-            "primera_entrega": next((i for i, ok in enumerate(self.successes, 1) if ok), None),
-            "estabilizacion": stabilization(self.rewards, self.steps, self.successes),
-            "pasos_promedio": float(np.mean(self.steps)),
-            "pasos_min_exitosos": min(successful) if successful else None,
-            "pasos_max": max(self.steps),
-            "recompensa_promedio": float(np.mean(self.rewards)),
-            "recompensa_max": max(self.rewards),
-            "recompensa_desv_std": float(np.std(self.rewards)),
-            "bateria_promedio": float(np.mean(self.batteries)),
-            "estados_aprendidos": len(self.agent.q_table),
-            "experiencias": len(self.agent.model) if hasattr(self.agent, "model") else None,
-            "epsilon_final": self.agent.epsilon,
-            "tiempo_calculo_s": self.compute_time,
-        }
-        summary.update(self.obstacles.summary(self.successes, self.obstacle_events))
-        summary.update(summarize_optimality(self.optimality_history))
-        for mode in ("OFF", "ON", "mixto"):
-            indices = [i for i, row in enumerate(self.obstacle_history) if row["modo"] == mode]
-            suffix = mode.lower()
-            summary[f"episodios_{suffix}"] = len(indices)
-            summary[f"primera_entrega_{suffix}"] = next((i+1 for i in indices if self.successes[i]), None)
-            summary[f"tasa_exito_{suffix}_pct"] = 100 * sum(self.successes[i] for i in indices) / len(indices) if indices else None
-        if self.scenario == 3:
-            for label, lo, hi in (("antes", 0, 4000), ("despues", 4000, n)):
-                values = self.successes[lo:hi]
-                summary[f"tasa_exito_{label}_pct"] = 100 * sum(values) / len(values) if values else None
-                summary[f"brecha_promedio_{label}_pct"] = summarize_optimality(self.optimality_history[lo:hi])["brecha_promedio_optimalidad_pct"]
-            summary["primera_entrega_despues"] = next((i for i, ok in enumerate(self.successes[4000:], 1) if ok), None)
-        history = [dict(algoritmo=self.selected, episodio=i, recompensa=r,
-                        pasos=p, exito=e, bateria=b, epsilon=eps, obstaculos=o,
-                         **self.obstacle_history[i-1], **self.optimality_history[i-1])
-                   for i, (r,p,e,b,eps,o) in enumerate(zip(self.rewards, self.steps,
-                       self.successes, self.batteries, self.epsilons, self.obstacle_events), 1)]
-        destination = RESULTS if self.scenario == 0 else RESULTS / f"escenario_{self.scenario}"
-        summaries, histories = (self.summaries, self.histories) if self.scenario == 0 else self.scenario_results.setdefault(self.scenario, ({}, {}))
-        summary["escenario"] = self.scenario
-        destination.mkdir(parents=True, exist_ok=True)
-        slug = SLUGS[self.selected]
-        data = dict(summary, episodios_entrenamiento=n, rewards_train=self.rewards,
-                    steps_train=self.steps, successes_train=self.successes,
-                    battery_train=self.batteries, epsilon_train=self.epsilons,
-                    q_table=self.agent.q_table, tiempo_entrenamiento=self.compute_time,
-                    alpha=self.agent.alpha, gamma=self.agent.gamma,
-                    epsilon_min=self.agent.epsilon_min, epsilon_decay=self.agent.epsilon_decay,
-                    planning_steps=getattr(self.agent, "planning_steps", None),
-                    theta=getattr(self.agent, "theta", None),
-                    semilla=None, exploration_count=self.agent.exploration_count,
-                    exploitation_count=self.agent.exploitation_count,
-                    real_update_count=self.agent.real_update_count,
-                    planning_update_count=max(0, self.agent.q_update_count - self.agent.real_update_count),
-                    obstaculos_config=self.obstacles.config(),
-                    obstaculos_por_episodio=list(self.obstacle_events),
-                     historial_obstaculos=list(self.obstacle_history),
-                     historial_optimalidad=list(self.optimality_history))
-        if hasattr(self.agent, "model"):
-            data["model"] = self.agent.model
-        with (destination / (slug + ".pkl.tmp")).open("wb") as f:
-            pickle.dump(data, f)
-        (destination / (slug + ".pkl.tmp")).replace(destination / (slug + ".pkl"))
-        write_csv(destination / (slug + "_historial.csv"), history)
-        summaries[self.selected] = summary
-        histories[self.selected] = history
-        write_csv(destination / "comparacion_algoritmos.csv", list(summaries.values()))
-        write_csv(destination / "historial_entrenamiento.csv", [row for rows in histories.values() for row in rows])
-        print("\nResultados guardados:", self.selected)
-        for key, value in summary.items():
-            print(f"{key}: {value}")
 
     def update(self, dt):
         if not self.running:
@@ -384,42 +258,15 @@ class Simulator:
             self.credit -= 1.0
 
     def advance_or_reset(self):
-        if self.complete:
-            self.running = False
-            self.status = "Entrenamiento completado"
-        elif self.finished or self.failed:
-            self.episode += 1
-            self.begin_episode()
-        else:
+        if self.running and not (self.finished or self.failed):
             self.advance()
 
     def select_algorithm(self, name):
         self.select_session(self.scenario, name)
 
     def select_session(self, scenario, name):
-        if (scenario, name) == (self.scenario, self.selected):
-            return
-        fields = ("env", "agent", "episode", "rewards", "steps", "successes",
-                  "compute_time", "batteries", "epsilons",
-                  "error", "complete", "step_count", "reward_total", "finished",
-                  "failed", "heading", "start_pos", "target_pos", "progress",
-                  "elapsed", "package_taken", "trajectory", "status",
-                  "obstacles", "obstacle_events", "obstacle_fx", "editing_obstacles",
-                  "obstacle_steps", "episode_layouts", "obstacle_history",
-                  "optimal_cache", "optimality_history", "started")
-        self.sessions[(self.scenario, self.selected)] = {key: getattr(self, key) for key in fields}
-        self.scenario = scenario
-        self.selected = name
-        self.obstacle_message = ""
-        self.credit = 0.0
-        if (scenario, name) in self.sessions:
-            for key, value in self.sessions.pop((scenario, name)).items():
-                setattr(self, key, value)
-            self.running = False
-            if not self.can_edit():
-                self.editing_obstacles = False
-            self.status = "En pausa" if not self.complete else "Entrenamiento completado"
-        else:
+        if (scenario, name) != (self.scenario, self.selected):
+            self.scenario, self.selected = scenario, name
             self.reset()
 
     def request_reset(self):
@@ -460,57 +307,42 @@ class Simulator:
                 fx[cell] = int(255 * (1.0 - fraction))
         return fx
 
-    def can_edit(self):
-        return not self.complete and self.scenario == 0
 
-    def toggle_dynamic(self):
-        """Activa la edición, no cambia los obstáculos existentes."""
-        if not self.can_edit():
-            self.obstacle_message = "Edición bloqueada en este escenario. "
-            return
-        self.editing_obstacles = not self.editing_obstacles
-        self.obstacle_message = ("Pulsa una celda para agregar o retirar."
-                                 if self.editing_obstacles else "Edición desactivada.")
 
-    def edit_obstacle(self, cell):
-        if not self.editing_obstacles or not self.can_edit():
-            return False
-        reserved = {self.start_pos, self.target_pos} if self.progress < 1.0 else {self.target_pos}
-        # No modificar un episodio ya contabilizado: esperar al siguiente.
-        if self.finished or self.failed:
-            self.obstacle_message = "Espera al inicio del siguiente episodio."
-            return False
-        accepted, message, events = self.obstacles.toggle(
-            cell, self.step_count, reserved=reserved, mission_active=True)
-        self.obstacle_message = message
-        if accepted:
-            if self.scenario == 2:
-                self.experimental_layout = set(self.env.blocked_positions)
-                # Las sesiones fijas aún no iniciadas se recrean con el mapa común.
-                for key in list(self.sessions):
-                    if key[0] == 2:
-                        del self.sessions[key]
-            self.note_obstacle_events(events)
-        return accepted
 
     def upper_height(self):
         return self.vis.screen.get_height()
 
     def metrics(self):
         return [
-            ("Episodios", "episodios", 0),
-            ("Primera entrega exitosa (episodio)", "primera_entrega", 0),
+            ("Primera entrega exitosa (episodio)", "primera_entrega", 1),
             ("Tasa de éxito (%)", "tasa_exito_pct", 2),
             ("Pasos promedio", "pasos_promedio", 2),
-            ("Mínimo de pasos exitosos", "pasos_min_exitosos", 0),
             ("Recompensa promedio", "recompensa_promedio", 2),
-            ("Tiempo de cálculo (s)", "tiempo_calculo_s", 2),
-            ("Optimalidad (%)", "porcentaje_optimalidad_pct", 2),
-            ("Brecha promedio (%)", "brecha_promedio_optimalidad_pct", 2),
+            ("Tiempo de entrenamiento (s)", "tiempo_calculo_s", 2),
+            ("Brecha de optimalidad (%)", "brecha_promedio_optimalidad_pct", 2),
         ]
 
     def report_rows(self):
-        return self.summaries if self.summaries else self.saved_summaries
+        from trained_models import official_run, SEEDS
+        run = official_run()
+        result = {}
+        for scenario in (1, 2, 3):
+            result[scenario] = {}
+            for name, slug in SLUGS.items():
+                records = []
+                for seed in SEEDS:
+                    path = run / f"semilla_{seed}" / slug / f"escenario_{scenario}" / "comparacion_algoritmos.csv"
+                    with path.open(encoding="utf-8-sig", newline="") as f:
+                        matches = [r for r in csv.DictReader(f) if r.get("algoritmo") == name]
+                    if len(matches) != 1:
+                        raise ValueError(f"Resumen incorrecto: {path}")
+                    r = matches[0]
+                    if (int(r["semilla"]), int(r["escenario"]), int(r["episodios"])) != (seed, scenario, 20000):
+                        raise ValueError(f"Metadatos incorrectos: {path}")
+                    records.append(r)
+                result[scenario][name] = records
+        return result
 
     def open_report(self, name=None):
         self.running = False
@@ -520,17 +352,37 @@ class Simulator:
         self.page = "report"
         self.report_name = "compare"
         self.report_scroll = 0
-        self.report_cache = None
-        self.report_scenario = self.scenario
-
-    def report_value(self, row, key, decimals):
-        value = row.get(key)
-        if value is None or value == "":
-            return "—"
+        self.report_scenario = self.scenario if self.scenario in (1, 2, 3) else 1
+        self.report_error = ""
         try:
-            return f"{float(value):,.{decimals}f}"
-        except (ValueError, TypeError):
-            return str(value)
+            self.report_cache = self.report_rows()
+        except FileNotFoundError:
+            self.report_cache = {}
+            self.report_error = "Entrenamientos definitivos pendientes o incompletos."
+        except (OSError, ValueError, KeyError) as exc:
+            self.report_cache = {}
+            self.report_error = "Resultados oficiales inválidos. Revisar terminal."
+            print(self.report_error, exc)
+
+    def report_value(self, rows, key, decimals):
+        values = []
+        for row in rows:
+            raw = row.get(key)
+            if raw is None or raw == "":
+                continue
+            try:
+                value = float(raw)
+            except (ValueError, TypeError):
+                return "Inválido"
+            if not np.isfinite(value):
+                return "Inválido"
+            values.append(value)
+        n = len(values)
+        if not n:
+            return "—"
+        mean = f"{np.mean(values):,.{decimals}f}"
+        sd = f"{np.std(values, ddof=1):,.{decimals}f}" if n > 1 else "—"
+        return f"{mean} ± {sd}" + (f" ({n}/5)" if n < 5 else "")
 
     def draw_report(self):
         screen = self.vis.screen
@@ -557,51 +409,49 @@ class Simulator:
             pygame.draw.rect(screen, (15,118,110) if active else (37,53,78), r, border_radius=px(7))
             put(label, x+width/2, y+7, 14, center=True)
             self.report_buttons.append((r, action))
-        rows = self.report_rows()
-        scenario = getattr(self, "report_scenario", 0)
-        put("REPORTE DE RESULTADOS", 28, 20, 27, bold=True)
-        put("Comparación de algoritmos de aprendizaje por refuerzo", 30, 58, 15, muted)
+        scenario = getattr(self, "report_scenario", 1)
+        put("REPORTE DE RESULTADOS EXPERIMENTALES", 28, 20, 25, bold=True)
+        put("20 000 episodios por entrenamiento · 5 repeticiones por algoritmo y escenario", 30, 58, 15, muted)
         button("Volver al almacén", w-188, 24, 160, "back")
-        labels = ("Sesión exploratoria", "1 · Sin obstáculos", "2 · Obstáculos fijos", "3 · Adaptación")
-        for i, label in enumerate(labels):
-            button(label, 28+i*(w-56)/4, 96, (w-56)/4-8, f"scenario:{i}", scenario==i)
-        # No inferir escenarios controlados a partir de conteos ON/OFF.
-        visible = rows if scenario == 0 else self.scenario_results.get(scenario, ({}, {}))[0]
-        put((f"{len(rows)}/3 algoritmos con resultados · " + ("Sesión actual" if self.summaries else "Resultados guardados")) if scenario == 0 else f"{len(visible)}/3 algoritmos con resultados", 30, 145, 15, muted)
+        for i, label in enumerate(SCENARIOS[1:], 1):
+            button(label, 28+(i-1)*(w-56)/3, (96), (w-56)/3-8, f"scenario:{i}", scenario==i)
+        visible = (self.report_cache or {}).get(scenario, {})
+        put(self.report_error or "Resultados oficiales · 5 semillas por algoritmo", 30, 145, 15, muted)
         x, y, cw = 28, 180, w-56
-        labelw = cw*.38
+        labelw = cw*.36
         colw = (cw-labelw)/3
         metrics = self.metrics()
         if scenario == 3:
-            metrics += [("Éxito antes del cambio (%)", "tasa_exito_antes_pct", 2),
-                        ("Éxito después del cambio (%)", "tasa_exito_despues_pct", 2),
-                        ("Primera entrega tras el cambio", "primera_entrega_despues", 0),
-                        ("Brecha antes del cambio (%)", "brecha_promedio_antes_pct", 2),
-                        ("Brecha después del cambio (%)", "brecha_promedio_despues_pct", 2)]
-        rh = min(37, (h - y - 46 - 48) / len(metrics))
+            metrics = [m for m in metrics if m[1] != "brecha_promedio_optimalidad_pct"]
+            metrics += [("Cambios efectivos", "cambios_efectivos", 1),
+                        ("Obstáculos activos promedio", "obstaculos_activos_promedio", 2),
+                        ("Éxito últimos 1 000 episodios (%)", "tasa_exito_ultimos_1000_pct", 2)]
+            metrics += [(f"Éxito con máximo {k} obstáculos (%)", f"tasa_exito_max_{k}_pct", 2) for k in range(6)]
+        rh = min(37, (h - y - 46 - 24) / len(metrics))
         pygame.draw.rect(screen, panel, rect(x,y,cw,46+rh*len(metrics)), border_radius=px(10))
         put("INDICADOR", x+15, y+13, 15, muted, True)
         for i,name in enumerate(self.names):
-            put(name, x+labelw+(i+.5)*colw, y+13, 15, ((96,165,250),(74,222,128),(192,132,252))[i], True, True)
+            put(name, x+labelw+(i+.5)*colw, y+13, 14, ((96,165,250),(74,222,128),(192,132,252))[i], True, True)
         for j,(label,key,dec) in enumerate(metrics):
             yy = y+46+j*rh
             if j%2==0:
                 pygame.draw.rect(screen,(22,33,50),rect(x+1,yy,cw-2,rh))
-            put(label,x+15,yy+(rh-19)/2,15,muted)
+            put(label,x+15,yy+(rh-16)/2,min(14, int(rh-3)),muted)
             for i,name in enumerate(self.names):
-                put(self.report_value(visible.get(name,{}),key,dec),x+labelw+(i+.5)*colw,yy+(rh-21)/2,17,white,True,True)
-        if scenario == 0:
-            put("Las sesiones exploratorias no garantizan condiciones idénticas entre algoritmos.", 30, h-38, 14, muted)
+                put(self.report_value(visible.get(name,[]),key,dec),x+labelw+(i+.5)*colw,yy+(rh-16)/2,min(14, int(rh-3)),white,True,True)
         pygame.display.flip()
 
     def controls(self):
         """Controles en el pie de ventana, fuera del tablero y del panel."""
         w, h = self.vis.screen.get_size()
-        widths = (205, 190, 90, 90, 150, 40, 80)
-        gap = 10
-        total = sum(widths) + gap * (len(widths) - 1)
-        x = max(10, (w - total) // 2)
-        y = h - 60
+        _, gsize, gx, gy, _ = self.vis._geometry()
+        available = gsize + 24
+        gap = 5
+        weights = (205, 210, 90, 90, 40, 80)
+        widths = [max(1, int((available - gap * 5) * v / sum(weights))) for v in weights]
+        total = sum(widths) + gap * 5
+        x = gx + (gsize - total) // 2
+        y = min(h - 42, gy + gsize + 18)
         rects = []
         for width in widths:
             rects.append(pygame.Rect(x, y, width, 38))
@@ -623,13 +473,18 @@ class Simulator:
             return
         if self.confirm_reset:
             return
-        dropdown, scenario_button, play, reset, toggle, slower, faster = self.controls()
+        dropdown, scenario_button, play, reset, slower, faster = self.controls()
         if self.scenario_dropdown:
             self.scenario_dropdown = False
-            for i, name in enumerate(SCENARIOS):
-                item = pygame.Rect(scenario_button.x, scenario_button.top - (len(SCENARIOS) - i) * 34, scenario_button.w, 34)
+            choices = self.scenario_choices()
+            for i, (scenario, phase, name) in enumerate(choices):
+                item = pygame.Rect(scenario_button.x, scenario_button.top - (len(choices) - i) * 34, scenario_button.w, 34)
                 if item.collidepoint(pos):
-                    self.select_session(i, self.selected)
+                    if self.demo:
+                        self.scenario, self.phase = scenario, phase
+                        self.reset()
+                    else:
+                        self.select_session(scenario, self.selected)
                     return
             return
         if self.dropdown:
@@ -648,39 +503,40 @@ class Simulator:
             self.start_pause()
         elif reset.collidepoint(pos):
             self.request_reset()
-        elif toggle.collidepoint(pos):
-            self.toggle_dynamic()
         elif slower.collidepoint(pos):
             self.speed_index = max(0, self.speed_index - 1)
             self.credit = 0.0
         elif faster.collidepoint(pos):
             self.speed_index = min(len(SPEEDS) - 1, self.speed_index + 1)
             self.credit = 0.0
-        elif self.editing_obstacles:
-            cell, gsize, gx, gy, _ = self.vis._geometry()
-            if pygame.Rect(gx, gy, gsize, gsize).collidepoint(pos):
-                self.edit_obstacle(((pos[1] - gy) // cell, (pos[0] - gx) // cell))
 
     def report_button(self):
         return pygame.Rect(self.vis.screen.get_width()-155, 18, 135, 36)
 
+    def scenario_choices(self):
+        return [(i, "antes", name) for i, name in enumerate(SCENARIOS) if i]
+
     def draw_controls(self):
         surf = self.vis.screen
-        dropdown, scenario_button, play, reset, toggle, slower, faster = self.controls()
+        dropdown, scenario_button, play, reset, slower, faster = self.controls()
         dynamic_on = self.editing_obstacles
         items = [
             (dropdown, self.selected + "  v", (37, 53, 78)),
-            (scenario_button, SCENARIOS[self.scenario] + "  v", (37, 53, 78)),
-            (play, "Pausar" if self.running else "Iniciar", (13, 116, 98)),
+            (scenario_button, (next(name for sc, phase, name in self.scenario_choices() if sc == self.scenario)) + "  v", (37, 53, 78)),
+            (play, "Pausar" if self.running else "Iniciar", (53, 65, 86) if self.demo and not self.model_path else (13, 116, 98)),
             (reset, "Reiniciar", (53, 65, 86)),
-            (toggle, "Editando" if dynamic_on else "Editar obstáculos", (30, 90, 140) if dynamic_on else (53, 65, 86)),
             (slower, "−", (53, 65, 86)),
             (faster, f"+  {SPEEDS[self.speed_index]}x", (53, 65, 86)),
         ]
         for rect, label, color in items:
             pygame.draw.rect(surf, color, rect, border_radius=7)
             pygame.draw.rect(surf, (88, 111, 142), rect, 1, border_radius=7)
-            text = self.font.render(label, True, (245, 248, 252))
+            size = 16
+            font = self.font
+            while font.size(label)[0] > rect.w - 6 and size > 8:
+                size -= 1
+                font = pygame.font.SysFont("arial", size, bold=True)
+            text = font.render(label, True, (245, 248, 252))
             surf.blit(text, text.get_rect(center=rect.center))
         items_rect = self.report_button()
         pygame.draw.rect(surf, (37,53,78), items_rect, border_radius=7)
@@ -694,9 +550,10 @@ class Simulator:
                 label = self.font.render(name, True, (245, 248, 252))
                 surf.blit(label, (rect.x + 10, rect.y + 7))
         if self.scenario_dropdown:
-            for i, name in enumerate(SCENARIOS):
-                rect = pygame.Rect(scenario_button.x, scenario_button.top - (len(SCENARIOS) - i) * 34, scenario_button.w, 34)
-                pygame.draw.rect(surf, (15,118,110) if i == self.scenario else (37,53,78), rect)
+            choices = self.scenario_choices()
+            for i, (scenario, phase, name) in enumerate(choices):
+                rect = pygame.Rect(scenario_button.x, scenario_button.top - (len(choices) - i) * 34, scenario_button.w, 34)
+                pygame.draw.rect(surf, (15,118,110) if scenario == self.scenario else (37,53,78), rect)
                 pygame.draw.rect(surf, (88,111,142), rect, 1)
                 label = self.small.render(name, True, (245,248,252))
                 surf.blit(label, (rect.x+10, rect.y+8))
@@ -715,6 +572,17 @@ class Simulator:
         battery = self.env.battery
         info = {
             "algorithm": self.selected,
+            "demo": self.demo,
+            "scenario": self.scenario,
+            "scenario_name": SCENARIOS[self.scenario],
+            "model_ready": bool(self.model_path),
+            "trained_episodes": 20000 if self.model_path else None,
+            "demo_seed": 42,
+            "extra_episodes": len(self.successes) if self.scenario == 0 and self.model_path else 0,
+            "package_status": "Entregado" if self.finished else "Recogido" if self.env.has_package else "Pendiente",
+            "active_obstacles": len(self.env.blocked_positions),
+            "effective_changes": getattr(self.obstacles, "effective_changes", 0),
+
             "trajectory": self.trajectory,
             "epsilon": self.agent.epsilon,
             "exploration": self.agent.exploration_count,
@@ -732,7 +600,7 @@ class Simulator:
             "battery_max": INITIAL_BATTERY,
             "status": self.status,
             "status_kind": "success" if self.finished else "fail" if self.failed else None,
-            "obstacles": self.obstacles.info(),
+            "obstacles": self.obstacles.info() if self.scenario == 3 else None,
             "editing_obstacles": self.editing_obstacles,
             "obstacle_message": self.obstacle_message,
         }
@@ -765,7 +633,7 @@ class Simulator:
                             self.confirm_reset = False
                             if self.scenario == 0:
                                 self.summaries.pop(self.selected, None)
-                            self.reset()
+                            self.reset(preserve=self.demo)
                         elif event.key in (pygame.K_n, pygame.K_ESCAPE):
                             self.confirm_reset = False
                             self.status = "En pausa"
@@ -773,8 +641,6 @@ class Simulator:
                         self.start_pause()
                     elif event.key == pygame.K_r:
                         self.request_reset()
-                    elif event.key == pygame.K_o:
-                        self.toggle_dynamic()
                     elif event.key == pygame.K_ESCAPE:
                         self.dropdown = False
                         self.scenario_dropdown = False
@@ -796,4 +662,4 @@ class Simulator:
 
 
 if __name__ == "__main__":
-    Simulator().run()
+    Simulator(demo=True).run()

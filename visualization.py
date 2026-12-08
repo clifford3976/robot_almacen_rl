@@ -14,14 +14,14 @@ from config import GRID_SIZE, START, PICKUP, DELIVERY, SHELVES, INITIAL_BATTERY
 # PALETA
 # ------------------------------------------------------------
 BG_TOP = (11, 17, 32)
-BG_BOTTOM = (22, 32, 54)
+BG_BOTTOM = (13, 20, 35)
 PANEL = (24, 34, 54)
 PANEL_EDGE = (51, 65, 92)
 FLOOR_A = (46, 58, 80)
 FLOOR_B = (51, 64, 88)
 FLOOR_LINE = (38, 48, 68)
 WHITE = (241, 245, 249)
-MUTED = (148, 163, 184)
+MUTED = (190, 203, 220)
 ACCENT = (56, 189, 248)
 
 C_START = (59, 130, 246)
@@ -270,8 +270,9 @@ class WarehouseRenderer:
         pygame.display.set_caption(title)
         self.clock = pygame.time.Clock()
         names = "segoeui,helveticaneue,sfprodisplay,inter,arial,dejavusans"
-        self.f_title = pygame.font.SysFont(names, 22, bold=True)
+        self.f_title = pygame.font.SysFont(names, 32, bold=True)
         self.f_sub = pygame.font.SysFont(names, 15)
+        self.f_header_sub = pygame.font.SysFont(names, 22)
         self.f_text = pygame.font.SysFont(names, 17)
         self.f_bold = pygame.font.SysFont(names, 17, bold=True)
         self.f_big = pygame.font.SysFont(names, 30, bold=True)
@@ -284,17 +285,20 @@ class WarehouseRenderer:
     # ---------------- geometría ----------------
     def _geometry(self):
         w, h = self.screen.get_size()
-        hud = self.HUD_W if w >= 900 else 0
         margin = 24
-        top = 160  # Espacio exclusivo para título y subtítulo; el tablero empieza debajo
-        footer = 78  # Reserva permanente para los controles inferiores
-        avail_w = max(100, w - hud - margin * 3 if hud else w - margin * 2)
+        top = 160
+        footer = 78
         avail_h = max(100, h - top - footer - 12)
+        # Mantener el tablero en la zona original y el HUD junto al borde derecho.
+        base_hud = min(350, w // 3) if w >= 900 else 0
+        avail_w = max(100, w - base_hud - margin * 3 if base_hud else w - margin * 2)
         cell = max(8, min(avail_w // GRID_SIZE, avail_h // GRID_SIZE))
         gsize = cell * GRID_SIZE
         gx = margin + max(0, (avail_w - gsize) // 2)
         gy = top + max(12, (avail_h - gsize) // 2)
-        hud_rect = pygame.Rect(w - hud - margin, top, hud, max(100, h - top - footer - 12)) if hud else None
+        room = max(0, w - margin - (gx + gsize + 60))
+        hud = min(room, round(w * .25), round(avail_h * 380 / 510)) if base_hud else 0
+        hud_rect = pygame.Rect(w - margin - hud, top, hud, avail_h) if hud >= 220 else None
         return cell, gsize, gx, gy, hud_rect
 
     def _build_grid(self, cell):
@@ -338,13 +342,13 @@ class WarehouseRenderer:
     def _header(self):
         w = self.screen.get_width()
         t = self.f_title.render("SISTEMA INTELIGENTE DE NAVEGACIÓN ROBÓTICA", True, WHITE)
-        self.screen.blit(t, (30, 18))
-        s = self.f_sub.render("Q-Learning · Dyna-Q · Prioritized Sweeping", True, MUTED)
-        self.screen.blit(s, (32, 50))
-        pygame.draw.line(self.screen, ACCENT, (30, 72), (30 + min(260, w // 3), 72), 2)
+        self.screen.blit(t, (30, 8))
+        s = self.f_header_sub.render("Q-Learning · Dyna-Q · Prioritized Sweeping", True, MUTED)
+        self.screen.blit(s, (32, 45))
+        pygame.draw.line(self.screen, ACCENT, (32, 76), (32 + s.get_width(), 76), 2)
 
     def _obstacle_strip(self, frame, info):
-        """Estado de edición y respuesta a la última modificación manual."""
+        """Estado del entorno dinámico y última modificación automática."""
         data = info.get("obstacles")
         if data is None:
             return
@@ -352,12 +356,11 @@ class WarehouseRenderer:
         rect = pygame.Rect(frame.x, 82, frame.w, 66)
         pygame.draw.rect(self.screen, PANEL, rect, border_radius=10)
         pygame.draw.rect(self.screen, PANEL_EDGE, rect, width=1, border_radius=10)
-        editing = info.get("editing_obstacles", False)
-        color = (74, 222, 128) if editing else MUTED
+        color = (74, 222, 128)
         x = rect.x + 12
         pygame.draw.circle(self.screen, color, (x + 4, rect.y + 12), 4)
-        self.screen.blit(self.f_sub.render("Edición activa" if editing else "Edición inactiva", True, color), (x + 15, rect.y + 3))
-        title = self.f_sub.render("Obstáculos manuales", True, MUTED)
+        self.screen.blit(self.f_sub.render("Cambios automáticos", True, color), (x + 15, rect.y + 3))
+        title = self.f_sub.render("Entorno dinámico", True, MUTED)
         self.screen.blit(title, (rect.right - 12 - title.get_width(), rect.y + 3))
         metrics = (("Presentes", len(data.get("active", ()))),
                    ("Agregados", data.get("appeared", 0)),
@@ -367,7 +370,7 @@ class WarehouseRenderer:
             txt = self.f_bold.render(f"{label}: {value}", True, WHITE)
             self.screen.blit(txt, txt.get_rect(center=(cx, rect.y + 30)))
         pygame.draw.line(self.screen, PANEL_EDGE, (x, rect.y + 42), (rect.right - 12, rect.y + 42))
-        message = info.get("obstacle_message") or ("Clic en una celda para agregar o retirar." if editing else "Activa Editar obstáculos para modificar el almacén.")
+        message = info.get("obstacle_message") or "Cambios aleatorios cada 5 a 15 pasos."
         font = self.f_sub
         if font.size(message)[0] > rect.w - 24:
             font = pygame.font.SysFont("segoeui,arial,dejavusans", 12)
@@ -387,93 +390,144 @@ class WarehouseRenderer:
             self.screen.blit(font.render(line, True, WHITE), (x, rect.y + 44 + i * 10))
 
     def _hud(self, rect, info):
-        # Panel compacto; se adapta a ventanas pequeñas sin ocultar indicadores.
-        height = 510
-        logical_w = 300
-        surface = pygame.Surface((logical_w, height), pygame.SRCALPHA)
-        pygame.draw.rect(surface, PANEL, surface.get_rect(), border_radius=18)
-        pygame.draw.rect(surface, PANEL_EDGE, surface.get_rect(), width=1, border_radius=18)
+        # Dibujar directamente a resolución de pantalla, sin ampliar un bitmap.
+        height, logical_w = 510, 380
+        scale = min(rect.w / logical_w, rect.h / height)
+        def px(v): return round(v * scale)
+        def point(v): return tuple(px(i) for i in v)
+        def rr(v): return pygame.Rect(*(px(i) for i in v))
+        surface = pygame.Surface((px(logical_w), px(height)), pygame.SRCALPHA)
+        def dr(color, r, width=0, border_radius=0):
+            pygame.draw.rect(surface, color, rr(r), width=max(1,px(width)) if width else 0, border_radius=px(border_radius))
+        def dl(color, a, b):
+            pygame.draw.line(surface, color, point(a), point(b), max(1,px(1)))
+        def alpha(r, color, radius=0):
+            blit_alpha_rect(surface, rr(r), color, radius=px(radius))
+        dr(PANEL, (0,0,logical_w,height), border_radius=18)
+        dr(PANEL_EDGE, (0,0,logical_w,height), width=1, border_radius=18)
         x, right = 18, logical_w - 18
         width = right - x
-
+        if not hasattr(self, '_hud_fonts'): self._hud_fonts = {}
         def put(text, y, font=None, color=WHITE, align="left", xx=None):
-            font = font or self.f_sub
-            image = font.render(str(text), True, color)
-            if image.get_width() > width:
-                image = pygame.transform.smoothscale(image, (width, max(1, round(image.get_height()*width/image.get_width()))))
-            anchor = x if xx is None else xx
-            if align == "right":
-                anchor = right - image.get_width()
-            elif align == "center":
-                anchor = (logical_w - image.get_width()) // 2
-            surface.blit(image, (anchor, y))
-
+            size = 15 if font is None or font is self.f_sub else 17 if font is self.f_bold else 30 if font is self.f_big else 17
+            bold = True
+            key = (max(9,px(size)),bold)
+            if key not in self._hud_fonts:
+                self._hud_fonts[key] = pygame.font.SysFont("arial,dejavusans", key[0], bold=bold)
+            f = self._hud_fonts[key]
+            image = f.render(str(text), True, color)
+            anchor = px(x if xx is None else xx)
+            if align == "right": anchor = px(right) - image.get_width()
+            elif align == "center": anchor = (surface.get_width() - image.get_width()) // 2
+            surface.blit(image, (anchor, px(y)))
         def label(text, y):
-            put(text.upper(), y, color=MUTED)
-
+            put(text.upper(), y, color=(147, 197, 253))
         def separator(y):
-            pygame.draw.line(surface, PANEL_EDGE, (x, y), (right, y))
+            dl(PANEL_EDGE, (x,y), (right,y))
 
-        label("Algoritmo", 14)
-        put(info.get("algorithm", "—"), 32, self.f_bold)
-        reward = float(info.get("reward", 0))
-        put("RECOMPENSA", 14, color=MUTED, align="right")
-        put(f"{reward:+.0f}" if reward.is_integer() else f"{reward:+.1f}", 32,
-            self.f_bold, (74, 222, 128) if reward >= 0 else (248, 113, 113), "right")
-        label("Episodio", 62)
-        put("PASO", 62, color=MUTED, xx=x + width//2)
-        put(info.get("episode", 0), 78, self.f_big)
-        put(info.get("step", 0), 78, self.f_big, xx=x + width//2)
-        battery = info.get("battery", 0)
-        capacity = max(1, info.get("battery_max", 1))
-        frac = max(0, min(1, battery/capacity))
-        label("Batería", 118)
-        put(f"{battery} / {capacity}", 116, self.f_bold, align="right")
-        bar = pygame.Rect(x, 140, width, 12)
-        pygame.draw.rect(surface, (15, 23, 42), bar, border_radius=6)
-        if frac > 0:
-            fill = pygame.Rect(x, 140, max(1, int(width*frac)), 12)
-            pygame.draw.rect(surface, lerp_color(C_DANGER, (34, 197, 94), min(1, frac*1.6)), fill, border_radius=6)
-        sc = {"success": C_DELIVERY, "fail": C_DANGER}.get(info.get("status_kind"), ACCENT)
-        chip = pygame.Rect(x, 164, width, 30)
-        blit_alpha_rect(surface, chip, (*sc, 40), radius=8)
-        pygame.draw.rect(surface, sc, chip, width=1, border_radius=8)
-        put(info.get("status", ""), 170, self.f_bold, align="center")
-        separator(206)
-        label("Aprendizaje", 214)
-        exploration = info.get("exploration", 0)
-        exploitation = info.get("exploitation", 0)
-        total = exploration + exploitation
-        epsilon = info.get("epsilon")
-        rows = [("Epsilon", f"{epsilon:.4f}" if epsilon is not None else "—"),
-                ("Exploración", f"{100*exploration/total:.1f}%" if total else "—"),
-                ("Explotación", f"{100*exploitation/total:.1f}%" if total else "—"),
-                ("Estados Q", info.get("q_states", "—"))]
-        for i, (name, value) in enumerate(rows):
-            put(name, 234 + i*18)
-            put(value, 234 + i*18, align="right")
-        separator(310)
-        label("Actualizaciones", 318)
-        rows = [("Reales", info.get("real_updates")),
-                ("Planificadas", info.get("planning_updates")),
-                ("Experiencias", info.get("model_size"))]
-        for i, (name, value) in enumerate(rows):
-            put(name, 338 + i*18)
-            put(value if value is not None else "—", 338 + i*18, align="right")
-        separator(398)
-        label("Leyenda", 406)
-        items = [("Inicio", C_START), ("Recogida", C_PICKUP), ("Entrega", C_DELIVERY),
-                 ("Estantes", C_RACK), ("Obstáculos", C_DANGER)]
-        for i, (name, color) in enumerate(items):
-            xx = x + (i % 2)*(width//2)
-            yy = 428 + (i//2)*22
-            pygame.draw.rect(surface, color, pygame.Rect(xx, yy+3, 12, 12), border_radius=3)
-            put(name, yy, xx=xx+18)
-        scale = min(rect.w / logical_w, rect.h / height)
-        if scale != 1:
-            surface = pygame.transform.smoothscale(surface, (max(1, round(logical_w*scale)), max(1, round(height*scale))))
+        if info.get("demo"):
+            def pair(name, value, y):
+                put(name, y, color=(220, 230, 242))
+                put(value, y, align="right")
+
+            label("Modelo entrenado", 14)
+            put(info.get("algorithm", "—"), 34, self.f_bold)
+            put(info.get("scenario_name", "—"), 56)
+            ready = info.get("model_ready", False)
+            pair("Episodios entrenados", f'{info["trained_episodes"]:,}'.replace(",", " ") if ready else "—", 80)
+            pair("Semilla", info.get("demo_seed") if ready else "—", 100)
+            separator(124)
+            label("Misión actual", 132)
+            pair("Pasos", info.get("step", 0), 153)
+            pair("Recompensa", f'{info.get("reward", 0):+.1f}', 173)
+            pair("Paquete", info.get("package_status", "—"), 193)
+            pair("Obstáculos activos", info.get("active_obstacles", 0), 213)
+            battery = info.get("battery", 0)
+            capacity = max(1, info.get("battery_max", 1))
+            frac = max(0, min(1, battery/capacity))
+            pair("Batería", f"{battery} / {capacity}", 235)
+            dr((15, 23, 42), (x, 257, width, 12), border_radius=6)
+            if frac > 0:
+                dr(lerp_color(C_DANGER, (34, 197, 94), min(1, frac*1.6)), (x, 257, max(1, int(width*frac)), 12), border_radius=6)
+            sc = {"success": C_DELIVERY, "fail": C_DANGER}.get(info.get("status_kind"), ACCENT)
+            chip = pygame.Rect(x, 281, width, 30)
+            alpha(chip, (*sc, 40), radius=8)
+            dr(sc, chip, width=1, border_radius=8)
+            put(info.get("status", ""), 287, self.f_bold, align="center")
+            separator(322)
+            if info.get("scenario") == 3:
+                label("Entorno dinámico", 330)
+                put("Aprendizaje protegido" if ready else "Modelo pendiente", 350)
+                put("Cambios cada 5 a 15 pasos", 370)
+                pair("Cambios efectivos", info.get("effective_changes", "—"), 390)
+            else:
+                label("Política fija", 330)
+                put("Aprendizaje protegido" if ready else "Modelo pendiente", 350)
+            separator(410)
+            label("Leyenda", 418)
+            items = [("Inicio", C_START), ("Recogida", C_PICKUP), ("Entrega", C_DELIVERY), ("Estantes", C_RACK), ("Obstáculos", C_DANGER)]
+            for i, (name, color) in enumerate(items):
+                xx = x + (i % 2)*(width//2)
+                yy = 438 + (i//2)*22
+                dr(color, pygame.Rect(xx, yy+3, 12, 12), border_radius=3)
+                put(name, yy, xx=xx+18)
+        else:
+            label("Algoritmo", 14)
+            put(info.get("algorithm", "—"), 32, self.f_bold)
+            reward = float(info.get("reward", 0))
+            put("RECOMPENSA", 14, color=MUTED, align="right")
+            put(f"{reward:+.0f}" if reward.is_integer() else f"{reward:+.1f}", 32,
+                self.f_bold, (74, 222, 128) if reward >= 0 else (248, 113, 113), "right")
+            label("Episodio", 62)
+            put("PASO", 62, color=MUTED, xx=x + width//2)
+            put(info.get("episode", 0), 78, self.f_big)
+            put(info.get("step", 0), 78, self.f_big, xx=x + width//2)
+            battery = info.get("battery", 0)
+            capacity = max(1, info.get("battery_max", 1))
+            frac = max(0, min(1, battery/capacity))
+            label("Batería", 118)
+            put(f"{battery} / {capacity}", 116, self.f_bold, align="right")
+            bar = pygame.Rect(x, 140, width, 12)
+            dr((15, 23, 42), bar, border_radius=6)
+            if frac > 0:
+                fill = pygame.Rect(x, 140, max(1, int(width*frac)), 12)
+                dr(lerp_color(C_DANGER, (34, 197, 94), min(1, frac*1.6)), fill, border_radius=6)
+            sc = {"success": C_DELIVERY, "fail": C_DANGER}.get(info.get("status_kind"), ACCENT)
+            chip = pygame.Rect(x, 164, width, 30)
+            alpha(chip, (*sc, 40), radius=8)
+            dr(sc, chip, width=1, border_radius=8)
+            put(info.get("status", ""), 170, self.f_bold, align="center")
+            separator(206)
+            label("Aprendizaje", 214)
+            exploration = info.get("exploration", 0)
+            exploitation = info.get("exploitation", 0)
+            total = exploration + exploitation
+            epsilon = info.get("epsilon")
+            rows = [("Epsilon", f"{epsilon:.4f}" if epsilon is not None else "—"),
+                    ("Exploración", f"{100*exploration/total:.1f}%" if total else "—"),
+                    ("Explotación", f"{100*exploitation/total:.1f}%" if total else "—"),
+                    ("Estados Q", info.get("q_states", "—"))]
+            for i, (name, value) in enumerate(rows):
+                put(name, 234 + i*18)
+                put(value, 234 + i*18, align="right")
+            separator(310)
+            label("Actualizaciones", 318)
+            rows = [("Reales", info.get("real_updates")),
+                    ("Planificadas", info.get("planning_updates")),
+                    ("Experiencias", info.get("model_size"))]
+            for i, (name, value) in enumerate(rows):
+                put(name, 338 + i*18)
+                put(value if value is not None else "—", 338 + i*18, align="right")
+            separator(398)
+            label("Leyenda", 406)
+            items = [("Inicio", C_START), ("Recogida", C_PICKUP), ("Entrega", C_DELIVERY),
+                     ("Estantes", C_RACK), ("Obstáculos", C_DANGER)]
+            for i, (name, color) in enumerate(items):
+                xx = x + (i % 2)*(width//2)
+                yy = 428 + (i//2)*22
+                dr(color, pygame.Rect(xx, yy+3, 12, 12), border_radius=3)
+                put(name, yy, xx=xx+18)
         target = surface.get_rect(midtop=(rect.centerx, rect.y))
-        blit_alpha_rect(self.screen, target.move(4, 6), (0, 0, 0, 70), radius=18)
         self.screen.blit(surface, target)
 
     # ---------------- API pública ----------------
@@ -539,17 +593,6 @@ class WarehouseRenderer:
         for (br, bc), alpha in fx.items():      # obstáculos que se están retirando
             if (br, bc) not in blocked_cells:
                 draw_barrier(self.screen, pygame.Rect(gx + bc * cell, gy + br * cell, cell, cell), alpha)
-
-        # El resaltado solo orienta el clic; no certifica la factibilidad.
-        if info.get("editing_obstacles", False):
-            mx, my = pygame.mouse.get_pos()
-            if gx <= mx < gx + gsize and gy <= my < gy + gsize:
-                hover = ((my - gy) // cell, (mx - gx) // cell)
-                hr, hc = hover
-                color = C_DANGER if hover in SHELVES or hover in (START, PICKUP, DELIVERY) else ACCENT
-                pygame.draw.rect(self.screen, color,
-                                 pygame.Rect(gx + hc * cell, gy + hr * cell, cell, cell).inflate(-4, -4),
-                                 width=2, border_radius=4)
 
         rr, rc = robot_pos
         rpx = int(gx + rc * cell)

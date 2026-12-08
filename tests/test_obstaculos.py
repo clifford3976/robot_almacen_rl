@@ -21,6 +21,13 @@ def check(name, condition):
     (OK if condition else BAD).append(name)
     print(' OK   ' if condition else ' FALLA', name)
 
+def toggle_button(sim):
+    """Botón 'Editar obstáculos' de la barra de controles (se busca por nombre, no por posición)."""
+    controls = sim.controls()
+    assert len(controls) == 7, f"La barra de controles cambió ({len(controls)} botones); actualiza toggle_button()"
+    dropdown, scenario_button, play, reset, toggle, slower, faster = controls
+    return toggle
+
 def safe_cell(env):
     return next(c for c in dyn.find_candidates(env) if c not in env.blocked_positions and c != env.position and dyn.analyze_mission(env, START, 0, set(env.blocked_positions)|{c})[0])
 
@@ -80,7 +87,7 @@ with tempfile.TemporaryDirectory() as tmp:
         sim.advance(); sim.progress = 1.0
         cell = next(c for c in dyn.find_candidates(sim.env) if c != sim.env.position and dyn.analyze_mission(sim.env,START,0,(c,))[0] and dyn.analyze_mission(sim.env,sim.env.position,sim.env.has_package,(c,))[0])
         before = snapshot(); agent = sim.agent; sim.running = True
-        sim.handle_click(sim.controls()[3].center)
+        sim.handle_click(toggle_button(sim).center)
         size, _, gx, gy, _ = sim.vis._geometry()
         xy = (gx+cell[1]*size+size//2, gy+cell[0]*size+size//2)
         sim.handle_click(xy)
