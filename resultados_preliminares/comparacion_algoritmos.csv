@@ -1,0 +1,4 @@
+﻿algoritmo,episodios,entregas_exitosas,episodios_fallidos,tasa_exito_pct,primera_entrega,estabilizacion,pasos_promedio,pasos_min_exitosos,pasos_max,recompensa_promedio,recompensa_max,recompensa_desv_std,bateria_promedio,estados_aprendidos,experiencias,epsilon_final,tiempo_calculo_s
+Q-Learning,10000,9090,910,90.9,543,3699,46.0236,33,100,59.6124,87.0,63.565565884683195,53.9764,152,,0.05,15.817422629799694
+Dyna-Q,10000,9118,882,91.18,275,3327,45.666,33,100,60.454,87.0,62.578955600105694,54.334,152,382,0.05,89.54451469343621
+Prioritized Sweeping,10000,8946,1054,89.46,407,3009,46.1546,33,100,57.1334,87.0,67.99306144335611,53.8454,152,382,0.05,141.63976369646844

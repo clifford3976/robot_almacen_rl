@@ -1,145 +1,121 @@
-
-# pathfinding.py
-# Búsqueda de caminos mediante BFS
-
+# pathfinding.py — rutas exactas con las restricciones del entorno
 from collections import deque
+from config import INITIAL_BATTERY
+
+MOVEMENTS = {'arriba': (-1, 0), 'abajo': (1, 0),
+             'izquierda': (0, -1), 'derecha': (0, 1)}
 
 
-def bfs(env, start, goal):
-    """
-    Busca el camino más corto entre dos posiciones
-    del almacén utilizando BFS.
-    """
+def _neighbors(env, node, obstacles):
+    row, col, package = node
+    # Batería positiva ficticia: el límite se verifica al final.
+    for action in env.get_valid_actions((row, col, package, 1, obstacles)):
+        if action == 'recoger':
+            yield (row, col, 1), action
+        elif action == 'entregar':
+            yield None, action  # misión completada
+        elif action in MOVEMENTS:
+            dr, dc = MOVEMENTS[action]
+            yield (row + dr, col + dc, package), action
 
-    # Comprobar que las posiciones sean válidas
-    if not env.is_valid_position(start):
-        return None
 
-    if not env.is_valid_position(goal):
-        return None
-
-    # Cola de posiciones pendientes
+def _search(env, start, goal, obstacles, forbidden=frozenset(), excluded=frozenset()):
     queue = deque([start])
-
-    # Posiciones visitadas
-    visited = {start}
-
-    # Guardar los predecesores
     parent = {start: None}
-
-    # Cuatro direcciones posibles
-    directions = [
-        (-1, 0),   # Arriba
-        (1, 0),    # Abajo
-        (0, -1),   # Izquierda
-        (0, 1),    # Derecha
-    ]
-
     while queue:
-        current = queue.popleft()
+        node = queue.popleft()
+        if goal(node):
+            nodes, actions = [node], []
+            while parent[node] is not None:
+                node, action = parent[node]
+                nodes.append(node)
+                actions.append(action)
+            return nodes[::-1], actions[::-1]
+        if node is None:
+            continue
+        for nxt, action in _neighbors(env, node, obstacles):
+            if nxt not in parent and nxt not in excluded and (node, nxt) not in forbidden:
+                parent[nxt] = (node, action)
+                queue.append(nxt)
+    return None
 
-        if current == goal:
-            break
 
-        row, col = current
-
-        for dr, dc in directions:
-            neighbor = (row + dr, col + dc)
-
-            if (
-                env.is_valid_position(neighbor)
-                and neighbor not in visited
-            ):
-                visited.add(neighbor)
-                parent[neighbor] = current
-                queue.append(neighbor)
-
-    # No existe camino
-    if goal not in visited:
+def bfs(env, start, goal, has_package=None):
+    """Camino entre posiciones, sin cambiar la fase de la misión."""
+    if not env.is_valid_position(start) or not env.is_valid_position(goal):
         return None
+    if has_package is None:
+        has_package = env.has_package
+    obstacles = tuple(sorted(env.blocked_positions))
+    source = (*start, int(has_package))
+    # No recoger ni entregar durante una búsqueda de un solo tramo.
+    result = _search(env, source, lambda n: n == (*goal, int(has_package)), obstacles,
+                     excluded=frozenset({None, (*env.pickup, 1-int(has_package))}))
+    return None if result is None else [n[:2] for n in result[0]]
 
-    # Reconstruir el camino
-    path = []
-    current = goal
 
-    while current is not None:
-        path.append(current)
-        current = parent[current]
+def _format(nodes, actions, battery):
+    positions = [n[:2] if n is not None else nodes[i-1][:2] for i, n in enumerate(nodes)]
+    return {'positions': positions, 'actions': actions, 'total_actions': len(actions),
+            'feasible': len(actions) <= battery}
 
-    path.reverse()
 
-    return path
+def optimal_mission(env, from_start=False):
+    """Ruta mínima completa (incluye recoger y entregar), o None si no existe."""
+    if env.done and not from_start:
+        return None
+    position = env.start if from_start else env.position
+    package = 0 if from_start else env.has_package
+    battery = INITIAL_BATTERY if from_start else env.battery
+    result = _search(env, (*position, package), lambda n: n is None,
+                     tuple(sorted(env.blocked_positions)))
+    return None if result is None else _format(*result, battery)
 
 
 def check_mission_feasibility(env):
+    """Interfaz compatible: (factible, acciones mínimas)."""
+    route = optimal_mission(env)
+    return (False, None) if route is None else (route['feasible'], route['total_actions'])
+
+
+def alternative_missions(env, max_routes=3, from_start=False):
+    """Hasta k rutas distintas sin ciclos en el estado (algoritmo de Yen + BFS).
+    Incluye la óptima; solo devuelve rutas dentro del presupuesto de batería.
     """
-    Comprueba si el robot puede completar la misión
-    desde su posición actual, considerando:
+    if max_routes <= 0 or (env.done and not from_start):
+        return []
+    position = env.start if from_start else env.position
+    package = 0 if from_start else env.has_package
+    battery = INITIAL_BATTERY if from_start else env.battery
+    obstacles = tuple(sorted(env.blocked_positions))
+    first = _search(env, (*position, package), lambda n: n is None, obstacles)
+    if first is None or len(first[1]) > battery:
+        return []
+    accepted = [first]
+    candidates = {}
+    while len(accepted) < max_routes:
+        nodes, actions = accepted[-1]
+        for i in range(len(actions)):
+            root = nodes[:i+1]
+            forbidden = {(p[i], p[i+1]) for p, a in accepted
+                         if len(p) > i+1 and p[:i+1] == root}
+            spur = _search(env, root[-1], lambda n: n is None, obstacles,
+                           forbidden, set(root[:-1]))
+            if spur is None:
+                continue
+            p = root[:-1] + spur[0]
+            a = actions[:i] + spur[1]
+            if len(a) <= battery and all(p != old for old, _ in accepted):
+                candidates[tuple(p)] = (p, a)
+        if not candidates:
+            break
+        key = min(candidates, key=lambda k: len(candidates[k][1]))
+        accepted.append(candidates.pop(key))
+    return [_format(p, a, battery) for p, a in accepted]
 
-    - Obstáculos actuales
-    - Si ya recogió el paquete
-    - Batería restante
 
-    Devuelve:
-    (factible, acciones_minimas)
-    """
-
-    # Si la misión ya terminó, no hay acciones pendientes
-    if env.done:
-        return False, None
-
-    current_position = env.position
-
-    # Caso 1: el robot todavía no tiene el paquete
-    if env.has_package == 0:
-
-        # Desde la posición actual hasta A
-        path_to_pickup = bfs(
-            env,
-            current_position,
-            env.pickup
-        )
-
-        # Desde A hasta B
-        path_to_delivery = bfs(
-            env,
-            env.pickup,
-            env.delivery
-        )
-
-        if (
-            path_to_pickup is None
-            or path_to_delivery is None
-        ):
-            return False, None
-
-        movements = (
-            len(path_to_pickup) - 1
-            + len(path_to_delivery) - 1
-        )
-
-        # Recoger y entregar
-        total_actions = movements + 2
-
-    # Caso 2: el robot ya tiene el paquete
-    else:
-
-        # Solo necesita llegar hasta B
-        path_to_delivery = bfs(
-            env,
-            current_position,
-            env.delivery
-        )
-
-        if path_to_delivery is None:
-            return False, None
-
-        movements = len(path_to_delivery) - 1
-
-        # Entregar el paquete
-        total_actions = movements + 1
-
-    # Comprobar si la batería es suficiente
-    feasible = total_actions <= env.battery
-
-    return feasible, total_actions
+def optimality_gap(actual_actions, optimal_actions):
+    """Brecha porcentual para una misión exitosa bajo el mismo mapa fijo."""
+    if optimal_actions <= 0 or actual_actions < optimal_actions:
+        raise ValueError('Las acciones deben corresponder a una misión exitosa comparable.')
+    return 100.0 * (actual_actions - optimal_actions) / optimal_actions

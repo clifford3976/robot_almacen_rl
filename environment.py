@@ -48,7 +48,7 @@ class WarehouseEnv:
 
     def reset(self):
         """
-        Reinicia el robot para comenzar un nuevo episodio.
+        Reinicia el robot para un nuevo episodio.
         Conserva los obstáculos dinámicos existentes.
         """
         self.position = self.start
@@ -79,9 +79,6 @@ class WarehouseEnv:
     def activate_blockage(self, position):
         """
         Agrega un obstáculo dinámico en una posición libre.
-
-        No permite bloquear R, A, B ni la posición
-        actual del robot.
         """
         if position in (self.start, self.pickup, self.delivery):
             return False
@@ -105,11 +102,83 @@ class WarehouseEnv:
         self.blocked_positions.remove(position)
         return True
 
+    def get_valid_actions(self, state=None):
+        """
+        Devuelve las acciones válidas considerando
+        las restricciones de navegación del robot.
+        """
+        if state is None:
+            if self.done:
+                return []
+
+            state = self.get_state()
+
+        row, col, has_package, battery, obstacles = state
+
+        if battery <= 0:
+            return []
+
+        position = (row, col)
+
+        # Restricción 2:
+        # Recoger obligatoriamente el paquete
+        if position == self.pickup and has_package == 0:
+            return ["recoger"]
+
+        # Restricción 5:
+        # Entregar obligatoriamente el paquete
+        if position == self.delivery and has_package == 1:
+            return ["entregar"]
+
+        movements = {
+            "arriba": (-1, 0),
+            "abajo": (1, 0),
+            "izquierda": (0, -1),
+            "derecha": (0, 1),
+        }
+
+        valid_actions = []
+        blocked = set(obstacles)
+
+        for action, (dr, dc) in movements.items():
+
+            new_position = (row + dr, col + dc)
+            nr, nc = new_position
+
+            # Verificar los límites del almacén
+            if not (0 <= nr < GRID_SIZE and 0 <= nc < GRID_SIZE):
+                continue
+
+            # Evitar estanterías
+            if new_position in self.shelves:
+                continue
+
+            # Evitar obstáculos dinámicos
+            if new_position in blocked:
+                continue
+
+            # Restricción 1:
+            # No regresar al punto inicial
+            if new_position == self.start:
+                continue
+
+            # Restricción 3:
+            # No regresar a la recogida con el paquete
+            if new_position == self.pickup and has_package == 1:
+                continue
+
+            # Restricción 4:
+            # No entrar a la entrega sin el paquete
+            if new_position == self.delivery and has_package == 0:
+                continue
+
+            valid_actions.append(action)
+
+        return valid_actions
+
     def move(self, action):
         """
-        Ejecuta un movimiento.
-
-        Devuelve True si el robot puede moverse.
+        Ejecuta un movimiento respetando las restricciones.
         """
         movements = {
             "arriba": (-1, 0),
@@ -122,6 +191,10 @@ class WarehouseEnv:
             raise ValueError(
                 f"Movimiento desconocido: {action}"
             )
+
+        # Verificar que el movimiento esté permitido
+        if action not in self.get_valid_actions():
+            return False
 
         dr, dc = movements[action]
         row, col = self.position
@@ -136,7 +209,7 @@ class WarehouseEnv:
 
     def collect_package(self):
         """
-        Recoge el paquete en A si todavía no lo lleva.
+        Recoge el paquete en A.
         """
         if self.position == self.pickup and self.has_package == 0:
             self.has_package = 1
@@ -146,7 +219,7 @@ class WarehouseEnv:
 
     def deliver_package(self):
         """
-        Entrega el paquete en B si lo está transportando.
+        Entrega el paquete en B.
         """
         if self.position == self.delivery and self.has_package == 1:
             self.has_package = 0
@@ -173,23 +246,30 @@ class WarehouseEnv:
                 f"Acción desconocida: {action}"
             )
 
+        # Verificar la acción antes de consumir batería
+        valid_actions = self.get_valid_actions()
+
+        success = False
+
+        # Ejecutar únicamente acciones permitidas
+        if action in valid_actions:
+
+            if action in (
+                "arriba", "abajo", "izquierda", "derecha"
+            ):
+                success = self.move(action)
+
+            elif action == "recoger":
+                success = self.collect_package()
+
+            elif action == "entregar":
+                success = self.deliver_package()
+
         # Cada acción consume una unidad de batería
         self.battery -= 1
 
         # Recompensa básica
         reward = -1
-
-        # Ejecutar acción
-        if action in (
-            "arriba", "abajo", "izquierda", "derecha"
-        ):
-            success = self.move(action)
-
-        elif action == "recoger":
-            success = self.collect_package()
-
-        else:
-            success = self.deliver_package()
 
         # Penalización por acción inválida
         if not success:
